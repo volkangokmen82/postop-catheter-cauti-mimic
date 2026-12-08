@@ -218,7 +218,8 @@ def cultures(root, subjects):
     pos["cfu_spec"] = pos.micro_specimen_id.map(mb.groupby("micro_specimen_id").cfu_row.any()).fillna(False).astype(bool)
     pos["cfu100k"] = pos.cfu_iso | pos.cfu_spec
     qp = (pos.quantity.fillna("") + " | " + pos.comments.fillna("").str[:60]).value_counts().head(12)
-    return pos.drop_duplicates(["micro_specimen_id", "org_name"]), q, qp
+    allspec = mb[["subject_id", "micro_specimen_id", "t"]].drop_duplicates("micro_specimen_id")
+    return pos.drop_duplicates(["micro_specimen_id", "org_name"]), q, qp, allspec
 
 
 def chart_scan(root, d, act_ids):
@@ -308,7 +309,7 @@ def sofa(d, ce, lb, root, vent24):
     avail = pd.DataFrame({"Platelets": plt_.reindex(s.index).notna(), "Bilirubin": bil.reindex(s.index).notna(),
                           "Creatinine": cre.reindex(s.index).notna(), "GCS": gcs.reindex(s.index).notna(),
                           "MAP": mapm.reindex(s.index).notna(), "PaO2/FiO2": pf.reindex(s.index).notna()})
-    return s.sofa, avail.mean() * 100
+    return s.sofa, avail.mean() * 100, s[["coag", "renal", "cns", "cardio"]].sum(axis=1)
 
 
 # =====================================================================
@@ -341,7 +342,7 @@ def main():
     fu = fu.where(~(d.deathtime.notna() & (d.deathtime < fu)), d.deathtime)
     d["fu_end"] = pd.to_datetime(np.where(d.removed_icu, fu, d.cath_stop))
 
-    pos, qtab, qpos = cultures(root, set(d.subject_id))
+    pos, qtab, qpos, allspec = cultures(root, set(d.subject_id))
     out("\nIdrar kulturu miktar/yorum alanlarinin en sik degerleri (dogrulama icin):")
     for k, v in qtab.items():
         out(f"  {k[:90]}: {sup(v)}")
@@ -369,7 +370,7 @@ def main():
 
     # ---------- kovaryatlar
     dx = pd.read_csv(find(root, "diagnoses_icd.csv.gz"), dtype={"icd_code": "string"})
-    dm = dx[((dx.icd_version == 10) & dx.icd_code.str.match(r"E1[0-4]")) |
+    dm = dx[((dx.icd_version == 10) & dx.icd_code.str.match(r"E0[89]|E1[013]")) |
             ((dx.icd_version == 9) & dx.icd_code.str.startswith("250"))].hadm_id
     d["diabetes"] = d.hadm_id.isin(dm).astype(int)
     d["female"] = (d.gender == "F").astype(int)
@@ -394,8 +395,9 @@ def main():
     bsc = di[(di.linksto == "chartevents") & lab.str.contains("bladder scan", case=False)]
     ce = chart_scan(root, d, list(act.itemid) + list(bsc.itemid))
     lb = lab_scan(root, d)
-    sofa_s, avail = sofa(d, ce, lb, root, vent24)
+    sofa_s, avail, sofa4_s = sofa(d, ce, lb, root, vent24)
     d["sofa"] = d.stay_id.map(sofa_s)
+    d["sofa4"] = d.stay_id.map(sofa4_s)
     out("\nMODIFIYE SOFA (ilk 24 saat): medyan (IQR) " + med_iqr(d.sofa))
     out("  Bilesen verisi olan hasta (%): " + ", ".join(f"{k} {v:.1f}" for k, v in avail.items()))
     br = ce[ce.itemid.isin(BRADEN) & (ce.charttime <= ce.intime + pd.Timedelta("24h"))]
@@ -502,7 +504,7 @@ def main():
             e = int(((p[ecol] == 1) & (p[tcol] >= kd) & (p[tcol] < hi_)).sum())
             if T > 0:
                 r, lo, up = poisson_ci(e, T)
-                hz.append({"day": kd, "events": e, "T": T, "rate": r, "lo": lo, "hi": up, "at_risk": int((p[tcol] > kd).sum())})
+                hz.append({"day": kd, "events": e, "T": T, "rate": r, "lo": lo, "hi": up, "at_risk": int((p[tcol] >= kd).sum())})
         res["hz"] = pd.DataFrame(hz)
         # Cox
         m = p.copy()
@@ -629,7 +631,7 @@ def main():
             e = int(((p[ecol] == 1) & (p[tcol] >= lo_) & (p[tcol] < hi_)).sum())
             r, l, u = poisson_ci(e, T)
             rr.append({"interval": f"{lo_:g}–{hi_:g}" if hi_ < 1e8 else f"≥{lo_:g}", "lo_d": lo_, "hi_d": hi_,
-                       "at_risk": int((p[tcol] > lo_).sum()), "days": round(T), "events": sup(e),
+                       "at_risk": int((p[tcol] >= lo_).sum()), "days": round(T), "events": sup(e),
                        "rate": round(r, 2), "ci": f"{l:.2f}–{u:.2f}", "l": l, "u": u})
         return pd.DataFrame(rr)
     CUTS = [0, 1, 2, 3, 5, 6, 8, 1e9]
@@ -804,6 +806,19 @@ def main():
     mp["excess"] = np.clip(mp.dur_d - 2, 0, None)
     out(f"  48 saati asan kateter-gunu: {mp.excess.sum():.0f} / {mp.dur_d.sum():.0f} ({100 * mp.excess.sum() / mp.dur_d.sum():.1f}%)")
     out(f"  Kateteri ICU'da cekilen: {npct(mp.removed_icu.sum(), len(mp))}; 48 saat icinde cekilen: {npct((mp.dur_d <= 2).sum(), len(mp))}")
+
+    # ---------- REVISION ANALYSES (Nursing Reports, round 1)
+    import pickle
+    ctx = {"d": d, "mp": mp, "rm": rm, "coh": coh, "ep_ids": set(ep.stay_id), "allspec": allspec, "cab": cab,
+           "COVS": COVS, "cv4": cv4, "base": base, "SDUM": SDUM, "odir": str(odir)}
+    with open(odir / "rev_cache.pkl", "wb") as fh:
+        pickle.dump(ctx, fh)
+    try:
+        sys.path.insert(0, str(Path(__file__).parent))
+        from revision_analyses import run_all
+        run_all(ctx, root)
+    except Exception as ex:
+        out(f"Revision analyses failed ({ex}); rerun with: python revision_analyses.py --root <MIMIC> --cache results/rev_cache.pkl")
 
     # ---------- Sekiller (dogrulanmis kohort, CAB)
     import matplotlib
