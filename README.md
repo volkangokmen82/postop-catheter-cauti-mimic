@@ -25,5 +25,14 @@ Results are written to `results/` next to the script: a summary text file, Excel
 - **Event coding:** CAB; catheter removal in the ICU (with a 24-h post-removal window) and death on catheter as competing events; ICU discharge with the catheter in place as censoring.
 - **Methods:** incidence per 1000 catheter-days, calendar catheter-days and days at risk; Kaplan–Meier and Aalen–Johansen cumulative incidence; cause-specific Cox model with modified first-24-h SOFA and calendar period, E-values and stability checks (bootstrap, optimism-corrected C-index, reduced, ridge-penalised and SOFA-free models); logistic model for catheter duration >48 h; mobilisation–removal temporal order, time-dependent Cox and 24-h landmark analyses; re-catheterisation with complete 48-h follow-up and a censored Cox model; nursing process indicators.
 
+## Revision (round 1) analyses
+`revision_analyses.py` is called automatically at the end of `catheter_cab_analysis.py`. It adds: the rule defining removal in the ICU and the end-of-follow-up breakdown of catheters ≤48 h; removal within 24 h; catheter documentation by calendar period and service and validation of insertion times against Foley urine output (outputevents 226559); Aalen–Johansen estimates with ICU discharge with the catheter in place as a competing event; prolonged catheterisation restricted to patients with known status at 48 h; landmark and re-catheterisation analyses with ICU discharge as a competing event; time-varying intravenous antibiotic exposure (d_items category "Antibiotics") and a four-component SOFA score; urine culture sampling per 1000 days at risk with Poisson regression; organisms at the first CAB; unadjusted estimates; and p values for the categorical blocks of Table 1. Other changes to the main script: ICD-10-CM diabetes codes E08–E11 and E13; numbers at risk counted at the start of each interval (≥) in the interval table.
+
+The script saves `results/rev_cache.pkl` before the revision block, so the revision analyses can be rerun without re-reading chartevents:
+```
+python revision_analyses.py --root <path-to-MIMIC-IV> --cache results/rev_cache.pkl
+```
+Output: `results/revision_summary.txt` and `results/revision_tables.xlsx`. The cache contains row-level MIMIC-IV data: keep it local and do not commit it.
+
 ## License
 MIT License (code only). MIMIC-IV data remain subject to the PhysioNet Credentialed Health Data License.
