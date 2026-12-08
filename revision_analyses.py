@@ -1,18 +1,41 @@
 # -*- coding: utf-8 -*-
 """
-Revision analyses (Nursing Reports, nursrep-4712257, round 1).
+Revision analyses for the postoperative catheter / CAB study (MIMIC-IV v3.1).
 
-Called at the end of catheter_cab_analysis.py (objects passed in memory), or run on its own from the
-cache written by that script, so that a failure here does not require re-reading chartevents:
+Runs automatically at the end of catheter_cab_analysis.py, or on its own from the cache written by that
+script, so that a failure here does not require re-reading the whole database:
 
     python revision_analyses.py --root <path-to-MIMIC-IV> --cache results/rev_cache.pkl
 
+Analyses, grouped by question (reviewer comments addressed in brackets: R1/R2/R3 = Reviewer 1/2/3)
+  A  Follow-up and catheter exposure
+     A1 rule for removal in the ICU, follow-up of catheters <=48 h            [R1, R2]   Table S4 note
+     A2 CAB with ICU discharge as a competing event                           [R1, R2]   Table S4
+     A3 prolonged catheterisation in patients with known status at 48 h       [R1]       Table S14
+     A4 time to removal in the ICU, ICU discharge and death competing         [R3]       Table S16
+  B  Catheter identification and cohort definition
+     B1 catheter documentation by period/service; insertion-time validation   [R1, R3]   Table S11
+     B2 Foley urine output without a Foley procedure event                    [R3]       Table S17
+     B3 results by postoperative verification criterion                       [R3]       Table S17
+     B4-B7 catheter episodes defined from charted Foley urine output          [R1, R3]   Table S19
+  C  Culture sampling (detection bias)
+     C1 urine cultures per 1000 days at risk, Poisson rate ratios             [R1, R2]   Table S12
+     C2 cultures by insertion type; Cox model in cultured patients            [R3]       Table S15
+     C3 organisms at the first CAB                                            [R2]       Table S3
+  D  Confounding and model specification
+     D1 time-varying antibiotics; four-component SOFA                         [R1, R2]   Table S6
+     D2 first-day SOFA, MIMIC Code Repository definition                      [R3]       Table S18
+     D3 unadjusted estimates                                                  [R2]       Table S13
+     D4 Table 1 p values for merged categories                                [R1]       Table 1
+  E  Nursing care processes
+     E1 mobilisation landmark with ICU discharge as a competing event         [R1, R3]   Table S7
+     E2 re-catheterisation with ICU discharge and death as competing events   [R1]       Table S8
 Every block runs inside its own try/except; a failing block prints its error and the rest continue.
-All counts below 10 are suppressed with sup().
-Output: results/revision_summary.txt and results/revision_tables.xlsx
+Counts below 10 are suppressed. Output: results/revision_summary.txt and results/revision_tables.xlsx
 """
 import argparse
 import pickle
+import time
 import traceback
 import warnings
 from pathlib import Path
@@ -23,7 +46,14 @@ from scipy import stats
 
 warnings.filterwarnings("ignore")
 LOG, SHEETS = [], {}
-FOLEY_OUT = 226559   # outputevents: urine output, Foley
+FOLEY_OUT = 226559
+UO_ITEMS = [226559, 226560, 226561, 226584, 226563, 226564, 226565, 226567, 226557, 226558, 227489]
+UO_IRRIG_IN = 227488
+FIO2_CHART = 223835
+GCS = [220739, 223900, 223901]
+MAP = [220052, 220181, 225312]
+LAB = {"plt": 51265, "bili": 50885, "crea": 50912, "pao2": 50821, "fio2": 50816}
+NOREPI, EPI, DOPA, DOBU = 221906, 221289, 221662, 221653
 
 
 def out(s=""):
@@ -97,8 +127,39 @@ def aj_at(times, events, cause, days=(3, 5, 7, 10, 14)):
     return res
 
 
+def scan(path, usecols, keep, chunksize=5_000_000, label=""):
+    parts, t0 = [], time.time()
+    for i, ch in enumerate(pd.read_csv(path, usecols=usecols, chunksize=chunksize), 1):
+        ch = keep(ch)
+        if len(ch):
+            parts.append(ch)
+        print(f"   {label} part {i} ({(time.time() - t0) / 60:.1f} min)", flush=True)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=usecols)
+
+
+def cox_table(df, tcol, ecol, covs, label):
+    from lifelines import CoxPHFitter
+    m = df[[tcol, ecol] + covs].dropna().copy()
+    m = m[m[tcol] > 0]
+    covs = [c for c in covs if m[c].nunique() > 1]
+    f = CoxPHFitter().fit(m[[tcol, ecol] + covs], tcol, ecol)
+    s = f.summary
+    rows = [{"Model": label, "Variable": c,
+             "HR (95% CI)": f"{s.loc[c, 'exp(coef)']:.2f} ({s.loc[c, 'exp(coef) lower 95%']:.2f}–{s.loc[c, 'exp(coef) upper 95%']:.2f})",
+             "p": fmt_p(s.loc[c, 'p'])} for c in covs]
+    out(f"  {label}: n={sup(len(m))}, events={sup(m[ecol].sum())}, C={f.concordance_index_:.3f}")
+    return rows
+
+
+def reduced_covs(df):
+    df = df.copy()
+    df["neuro_trauma"] = ((df.get("Neurosurgery", 0) == 1) | (df.get("Trauma_surgery", 0) == 1)).astype(int)
+    return df, ["age10", "female", "periop", "sofa", "neuro_trauma"]
+
+
+
 # ======================================================================
-@block("R1. RULE FOR 'REMOVED IN THE ICU' AND END OF FOLLOW-UP FOR CATHETERS <=48 h")
+@block("A1. RULE FOR 'REMOVED IN THE ICU' AND END OF FOLLOW-UP FOR CATHETERS <=48 h")
 def r_removal_rule(mp):
     out("  Rule: removed in the ICU = documented catheter end time >1 h before ICU discharge and patient alive "
         "at that time (died_cath = death at or before catheter end).")
@@ -135,7 +196,7 @@ def r_removal_rule(mp):
         {"Item": "Removed-in-ICU subset: catheter-days beyond 48 h (%)", "Value": f"{100 * e2 / rm_.dur_d.sum():.1f}"}])
 
 
-@block("R2. CATHETER DOCUMENTATION BY PERIOD AND SERVICE; VALIDATION OF INSERTION TIME (Table S11)")
+@block("B1. CATHETER DOCUMENTATION BY PERIOD AND SERVICE; VALIDATION OF INSERTION TIME (Table S11)")
 def r_documentation(root, coh, ep_ids, mp):
     c = coh.copy()
     c["has_foley"] = c.stay_id.isin(ep_ids).astype(int)
@@ -172,7 +233,7 @@ def r_documentation(root, coh, ep_ids, mp):
     SHEETS["S11b_insertion_validation"] = t2
 
 
-@block("R3. CAB WITH ICU DISCHARGE AS A COMPETING EVENT (Table S4 addition)")
+@block("A2. CAB WITH ICU DISCHARGE AS A COMPETING EVENT (Table S4 addition)")
 def r_cab_discharge(mp, full):
     for lab, p in [("Verified postoperative", mp), ("Full surgical-service", full)]:
         ev = p.ev_cab.values.copy()
@@ -189,7 +250,7 @@ def r_cab_discharge(mp, full):
         "cause-specific models treat all competing events as censoring.")
 
 
-@block("R4. PROLONGED CATHETERISATION - PATIENTS WITH KNOWN STATUS AT 48 h (Table S14)")
+@block("A3. PROLONGED CATHETERISATION - PATIENTS WITH KNOWN STATUS AT 48 h (Table S14)")
 def r_prolonged_known(mp, cv4):
     import statsmodels.api as sm
     known = (mp.dur_d > 2) | mp.removed_icu | mp.died_cath
@@ -207,7 +268,7 @@ def r_prolonged_known(mp, cv4):
     SHEETS["S14_prolonged_known"] = t
 
 
-@block("R5. MOBILISATION LANDMARK WITH ICU DISCHARGE AS A COMPETING EVENT (Table S7 addition)")
+@block("E1. MOBILISATION LANDMARK WITH ICU DISCHARGE AS A COMPETING EVENT (Table S7 addition)")
 def r_landmark_competing(mp, base, sdum):
     from lifelines import CoxPHFitter
     L = mp[mp.cath_stop > mp.cath_start + pd.Timedelta("24h")].copy()
@@ -240,7 +301,7 @@ def r_landmark_competing(mp, base, sdum):
     SHEETS["S7_landmark_competing"] = t
 
 
-@block("R6. RE-CATHETERISATION WITH ICU DISCHARGE/DEATH AS COMPETING EVENTS (Table S8 addition)")
+@block("E2. RE-CATHETERISATION WITH ICU DISCHARGE/DEATH AS COMPETING EVENTS (Table S8 addition)")
 def r_recath_competing(rm):
     r = rm.copy()
     # event: 1 recath within 48 h; 2 ICU discharge or death before 48 h without recath; 0 in ICU at 48 h
@@ -259,7 +320,7 @@ def r_recath_competing(rm):
     SHEETS["S8_recath_competing"] = t
 
 
-@block("R7. ANTIBIOTICS (time-varying) AND FOUR-COMPONENT SOFA (Table S6 addition)")
+@block("D1. ANTIBIOTICS (time-varying) AND FOUR-COMPONENT SOFA (Table S6 addition)")
 def r_antibiotics_sofa(root, mp, covs):
     from lifelines import CoxPHFitter, CoxTimeVaryingFitter
     di = pd.read_csv(find(root, "d_items.csv.gz"))
@@ -327,7 +388,7 @@ def r_antibiotics_sofa(root, mp, covs):
     SHEETS["S6_abx_sofa4"] = t
 
 
-@block("R8. URINE CULTURE SAMPLING PER 1000 CATHETER-DAYS (Table S12)")
+@block("C1. URINE CULTURE SAMPLING PER 1000 CATHETER-DAYS (Table S12)")
 def r_culture_intensity(mp, allspec, sdum):
     import statsmodels.api as sm
     x = mp[["stay_id", "subject_id", "cath_start", "fu_end"]].merge(allspec, on="subject_id")
@@ -362,7 +423,7 @@ def r_culture_intensity(mp, allspec, sdum):
     SHEETS["S12b_culture_poisson"] = t2
 
 
-@block("R9. ORGANISMS AT FIRST CAB (Table S3 addition)")
+@block("C3. ORGANISMS AT FIRST CAB (Table S3 addition)")
 def r_organisms(mp, cab):
     c = cab[cab.stay_id.isin(mp[mp.cab == 1].stay_id)].copy()
     first_t = c.groupby("stay_id").t.min()
@@ -383,7 +444,7 @@ def r_organisms(mp, cab):
     SHEETS["S3_organisms"] = t
 
 
-@block("R10. UNADJUSTED ESTIMATES (Table S13)")
+@block("D3. UNADJUSTED ESTIMATES (Table S13)")
 def r_unadjusted(mp, covs, cv4, sdum):
     from lifelines import CoxPHFitter
     import statsmodels.api as sm
@@ -417,7 +478,7 @@ def r_unadjusted(mp, covs, cv4, sdum):
     SHEETS["S13_unadjusted"] = t
 
 
-@block("R11. TABLE 1 CHECKS: p VALUES FOR CATEGORICAL BLOCKS AND MERGED CATEGORIES")
+@block("D4. TABLE 1 CHECKS: p VALUES FOR CATEGORICAL BLOCKS AND MERGED CATEGORIES")
 def r_table1(mp):
     rows = []
     for lab, col in [("Surgical service", "svc"), ("ICU type", "icu_type"), ("Calendar period (3 groups)", "period3")]:
@@ -438,20 +499,501 @@ def r_table1(mp):
     SHEETS["T1_pvalues"] = t
 
 
+@block("C2. URINE CULTURES BY INSERTION TYPE; COX MODEL RESTRICTED TO CULTURED PATIENTS")
+def t_cultured(mp, allspec, covs):
+    x = mp[["stay_id", "subject_id", "cath_start", "fu_end"]].merge(allspec, on="subject_id")
+    x = x[(x.t >= x.cath_start) & (x.t <= x.fu_end)]
+    n = x.groupby("stay_id").micro_specimen_id.nunique()
+    m = mp.copy()
+    m["n_cult"] = m.stay_id.map(n).fillna(0)
+    m["days"] = m.time_cab.clip(lower=1 / 24)
+    rows = []
+    for lab, g in [("Inserted perioperatively", m[m.periop == 1]), ("Inserted later in the ICU", m[m.periop == 0])]:
+        k = int(g.n_cult.sum())
+        rows.append({"Group": lab, "Patients": sup(len(g)), "Cultures": sup(k), "Days at risk": f"{g.days.sum():.0f}",
+                     "Cultures per 1000 days at risk (95% CI)": rate_str(k, g.days.sum()),
+                     "Patients with >=1 culture, n (%)": npct((g.n_cult > 0).sum(), len(g))})
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    SHEETS["T1a_cultures_insertion"] = t
+    c = m[m.n_cult > 0].copy()
+    c["E"] = (c.ev_cab == 1).astype(int)
+    out(f"  Cultured patients: {npct(len(c), len(m))}; CAB events among them: {sup(c.E.sum())} of {sup((m.ev_cab == 1).sum())}")
+    rows = cox_table(c, "time_cab", "E", covs, "Full model, cultured patients")
+    cr, rc = reduced_covs(c)
+    rows += cox_table(cr, "time_cab", "E", rc, "Reduced model, cultured patients")
+    t2 = pd.DataFrame(rows)
+    out(t2.to_string(index=False))
+    SHEETS["T1b_cox_cultured"] = t2
+
+
+@block("A4. TIME TO CATHETER REMOVAL IN THE ICU (ICU DISCHARGE AND DEATH AS COMPETING EVENTS)")
+def t_removal_competing(mp, cv4):
+    m = mp.copy()
+    m["ev_rm"] = np.where(m.removed_icu, 1, np.where(m.died_cath, 3, 2))   # 1 removal, 2 ICU discharge, 3 death
+    m["E_rm"] = (m.ev_rm == 1).astype(int)
+    m["E_dc"] = (m.ev_rm == 2).astype(int)
+    rows = []
+    for svc in ["All", "General surgery", "Cardiac surgery", "Neurosurgery", "Trauma surgery", "Other surgery"]:
+        g = m if svc == "All" else m[m.svc == svc]
+        a = aj_at(g.dur_d.values, g.ev_rm.values, 1, (1, 2, 3, 7))
+        b = aj_at(g.dur_d.values, g.ev_rm.values, 2, (1, 2, 3, 7))
+        rows.append({"Group": svc, "n": sup(len(g)), "Removal in ICU by day 1, %": a[1], "by day 2, %": a[2],
+                     "by day 3, %": a[3], "by day 7, %": a[7], "ICU discharge with catheter by day 2, %": b[2]})
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    SHEETS["T2a_removal_cif"] = t
+    rows = cox_table(m, "dur_d", "E_rm", cv4, "Cause-specific Cox: removal in the ICU")
+    rows += cox_table(m, "dur_d", "E_dc", cv4, "Cause-specific Cox: ICU discharge with catheter in place")
+    t2 = pd.DataFrame(rows)
+    out(t2.to_string(index=False))
+    SHEETS["T2b_removal_cox"] = t2
+
+
+@block("B2. CATHETER IDENTIFICATION: FOLEY URINE OUTPUT WITHOUT A FOLEY PROCEDURE EVENT")
+def t_triangulation(root, coh, ep_ids):
+    stays = set(coh.stay_id)
+    oe = scan(find(root, "outputevents.csv.gz"), ["stay_id", "charttime", "itemid", "value"],
+              lambda ch: ch[(ch.itemid == FOLEY_OUT) & ch.stay_id.isin(stays)], label="outputevents")
+    with_out = set(oe.stay_id.dropna().astype("int64"))
+    no_proc = stays - set(ep_ids)
+    both = with_out & set(ep_ids)
+    only_out = with_out & no_proc
+    rows = [{"Item": "Eligible ICU stays", "n (%)": sup(len(stays))},
+            {"Item": "Foley procedure event documented", "n (%)": npct(len(set(ep_ids) & stays), len(stays))},
+            {"Item": "Foley urine output charted", "n (%)": npct(len(with_out), len(stays))},
+            {"Item": "Both procedure event and urine output", "n (%)": npct(len(both), len(stays))},
+            {"Item": "Procedure event, no Foley urine output", "n (%)": npct(len((set(ep_ids) & stays) - with_out), len(stays))},
+            {"Item": "Foley urine output, no procedure event", "n (%)": npct(len(only_out), len(stays))},
+            {"Item": "Foley urine output among stays without a procedure event", "n (%)": npct(len(only_out), len(no_proc))}]
+    # how long was Foley output charted in stays without a procedure event?
+    o = oe[oe.stay_id.isin(only_out)].copy()
+    o["charttime"] = pd.to_datetime(o.charttime)
+    gg = o.groupby("stay_id").charttime
+    span = (gg.max() - gg.min()).dt.total_seconds() / 86400
+    rows.append({"Item": "Days between first and last Foley output (output only), median (IQR)", "n (%)": med_iqr(span)})
+    rows.append({"Item": "Output only, Foley output charted on >=2 days", "n (%)": npct((span >= 1).sum(), len(span))})
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    SHEETS["T3_identification"] = t
+
+
+@block("B3. RESULTS BY POSTOPERATIVE VERIFICATION CRITERION")
+def t_verification(mp, covs):
+    m = mp.copy()
+    m["crit"] = np.select([(m.or_proc == 1) & (m.pacu == 0), (m.or_proc == 1) & (m.pacu == 1), (m.or_proc == 0) & (m.pacu == 1)],
+                          ["Procedure code only", "Both criteria", "PACU only"], "None")
+    m["E"] = (m.ev_cab == 1).astype(int)
+    rows = []
+    for k in ["Procedure code only", "Both criteria", "PACU only"]:
+        g = m[m.crit == k]
+        if not len(g):
+            continue
+        ev = g.E.sum()
+        aj = aj_at(g.time_cab.values, g.ev_cab.values, 1, (14,))[14] if ev >= 10 else "Not reported (<10 events)"
+        rows.append({"Criterion": k, "Patients": sup(len(g)), "CAB events": sup(ev),
+                     "Per 1000 days at risk (95% CI)": rate_str(ev, g.time_cab.sum()) if ev >= 10 else "Not reported",
+                     "Aalen–Johansen day 14, %": aj,
+                     "Female, %": f"{100 * g.female.mean():.1f}", "Neurosurgery or trauma surgery, %":
+                         f"{100 * ((g.get('Neurosurgery', 0) == 1) | (g.get('Trauma_surgery', 0) == 1)).mean():.1f}"})
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    SHEETS["T4a_by_criterion"] = t
+    rows = []
+    for k in ["Procedure code only", "Both criteria"]:
+        g = m[m.crit == k]
+        if g.E.sum() >= 20:
+            gr, rc = reduced_covs(g)
+            rows += cox_table(gr, "time_cab", "E", rc, f"Reduced model, {k.lower()}")
+        else:
+            out(f"  {k}: fewer than 20 events, Cox model not fitted")
+    if rows:
+        t2 = pd.DataFrame(rows)
+        out(t2.to_string(index=False))
+        SHEETS["T4b_cox_by_criterion"] = t2
+
+
+@block("D2. FIRST-DAY SOFA (MIMIC CODE REPOSITORY DEFINITION) AND MODELS USING IT")
+def t_sofa_mc(root, d, mp, covs, cv4):
+    w = d[["stay_id", "hadm_id", "intime"]].copy()
+    w["hadm_id"] = w.hadm_id.astype("int64")
+    stays, hadms = set(w.stay_id), set(w.hadm_id)
+    # labs
+    lb = scan(find(root, "labevents.csv.gz"), ["hadm_id", "specimen_id", "itemid", "charttime", "valuenum"],
+              lambda ch: ch[ch.itemid.isin(LAB.values()) & ch.hadm_id.isin(hadms)], label="labevents")
+    lb["hadm_id"] = lb.hadm_id.astype("int64"); lb["charttime"] = pd.to_datetime(lb.charttime)
+    lb = lb.merge(w, on="hadm_id")
+    lb = lb[(lb.charttime >= lb.intime - pd.Timedelta("6h")) & (lb.charttime <= lb.intime + pd.Timedelta("24h"))]
+    inv = {v: k for k, v in LAB.items()}
+    lb["name"] = lb.itemid.map(inv)
+    plt_ = lb[lb.name == "plt"].groupby("stay_id").valuenum.min()
+    bil = lb[lb.name == "bili"].groupby("stay_id").valuenum.max()
+    cre = lb[lb.name == "crea"].groupby("stay_id").valuenum.max()
+    # charted: FiO2, GCS, MAP
+    ids = {FIO2_CHART} | set(GCS) | set(MAP)
+    ce = scan(find(root, "chartevents.csv.gz"), ["stay_id", "charttime", "itemid", "valuenum"],
+              lambda ch: ch[ch.itemid.isin(ids) & ch.stay_id.isin(stays)], label="chartevents")
+    ce["stay_id"] = ce.stay_id.astype("int64"); ce["charttime"] = pd.to_datetime(ce.charttime)
+    ce = ce.merge(w[["stay_id", "intime"]], on="stay_id")
+    c24 = ce[(ce.charttime >= ce.intime - pd.Timedelta("6h")) & (ce.charttime <= ce.intime + pd.Timedelta("24h"))]
+    # PaO2/FiO2: lab FiO2 from the same specimen, otherwise the last charted FiO2 within 4 h before the gas
+    pao2 = lb[lb.name == "pao2"][["stay_id", "specimen_id", "charttime", "valuenum"]].rename(columns={"valuenum": "pao2"})
+    fl = lb[lb.name == "fio2"][["specimen_id", "valuenum"]].rename(columns={"valuenum": "fio2_lab"}).drop_duplicates("specimen_id")
+    bg = pao2.merge(fl, on="specimen_id", how="left").sort_values("charttime")
+    fc = c24[(c24.itemid == FIO2_CHART) & c24.valuenum.notna()][["stay_id", "charttime", "valuenum"]].rename(
+        columns={"valuenum": "fio2_chart", "charttime": "ft"}).sort_values("ft")
+    bg = pd.merge_asof(bg, fc, left_on="charttime", right_on="ft", by="stay_id", direction="backward",
+                       tolerance=pd.Timedelta("4h"))
+    bg["fio2"] = bg.fio2_lab.fillna(bg.fio2_chart)
+    bg["fio2"] = np.where(bg.fio2 > 1, bg.fio2 / 100, bg.fio2)
+    bg = bg[(bg.fio2 >= 0.21) & (bg.fio2 <= 1) & (bg.pao2 > 0)]
+    pf = (bg.pao2 / bg.fio2).groupby(bg.stay_id).min()
+    mapm = c24[c24.itemid.isin(MAP) & c24.valuenum.between(10, 200)].groupby("stay_id").valuenum.min()
+    g = c24[c24.itemid.isin(GCS)].pivot_table(index=["stay_id", "charttime"], columns="itemid", values="valuenum",
+                                               aggfunc="first").dropna()
+    gcs = g.sum(axis=1).groupby(level=0).min() if len(g) else pd.Series(dtype=float)
+    # urine output, first 24 h
+    oe = scan(find(root, "outputevents.csv.gz"), ["stay_id", "charttime", "itemid", "value"],
+              lambda ch: ch[ch.itemid.isin(UO_ITEMS + [UO_IRRIG_IN]) & ch.stay_id.isin(stays)], label="outputevents")
+    oe["stay_id"] = oe.stay_id.astype("int64"); oe["charttime"] = pd.to_datetime(oe.charttime)
+    oe = oe.merge(w[["stay_id", "intime"]], on="stay_id")
+    oe = oe[(oe.charttime > oe.intime) & (oe.charttime <= oe.intime + pd.Timedelta("24h"))]
+    oe["v"] = np.where(oe.itemid == UO_IRRIG_IN, -oe.value, oe.value)
+    uo = oe.groupby("stay_id").v.sum()
+    # vasopressor doses (mcg/kg/min), first 24 h
+    ie = pd.read_csv(find(root, "inputevents.csv.gz"),
+                     usecols=["stay_id", "starttime", "endtime", "itemid", "rate", "rateuom", "patientweight"],
+                     parse_dates=["starttime", "endtime"])
+    ie = ie[ie.itemid.isin([NOREPI, EPI, DOPA, DOBU]) & ie.stay_id.isin(stays)].merge(w[["stay_id", "intime"]], on="stay_id")
+    ie = ie[(ie.starttime <= ie.intime + pd.Timedelta("24h")) & (ie.endtime >= ie.intime)]
+    r = ie.rate.astype(float)
+    u = ie.rateuom.fillna("")
+    wt = ie.patientweight.where(ie.patientweight > 20)
+    ie["dose"] = np.select([u == "mcg/kg/min", u == "mcg/min", u == "mg/kg/min"], [r, r / wt, r * 1000], np.nan)
+    vmax = ie.pivot_table(index="stay_id", columns="itemid", values="dose", aggfunc="max")
+    vent = set(d[d.vent24 == 1].stay_id)
+
+    def band(x, cuts):
+        return 0 if pd.isna(x) else int(sum(x >= c for c in cuts))
+    s = pd.DataFrame(index=d.stay_id.values)
+    s["coag"] = [0 if pd.isna(v) else (4 if v < 20 else 3 if v < 50 else 2 if v < 100 else 1 if v < 150 else 0)
+                 for v in plt_.reindex(s.index)]
+    s["liver"] = [band(v, [1.2, 2.0, 6.0, 12.0]) for v in bil.reindex(s.index)]
+    ren = []
+    for c_, u_ in zip(cre.reindex(s.index), uo.reindex(s.index)):
+        sc = band(c_, [1.2, 2.0, 3.5, 5.0])
+        if not pd.isna(u_):
+            sc = max(sc, 4 if u_ < 200 else 3 if u_ < 500 else 0)
+        ren.append(sc)
+    s["renal"] = ren
+    s["cns"] = [0 if pd.isna(v) else (0 if v >= 15 else 1 if v >= 13 else 2 if v >= 10 else 3 if v >= 6 else 4)
+                for v in gcs.reindex(s.index)]
+    cv = []
+    for sid in s.index:
+        ne = vmax.at[sid, NOREPI] if (sid in vmax.index and NOREPI in vmax.columns) else np.nan
+        ep = vmax.at[sid, EPI] if (sid in vmax.index and EPI in vmax.columns) else np.nan
+        dp = vmax.at[sid, DOPA] if (sid in vmax.index and DOPA in vmax.columns) else np.nan
+        db = vmax.at[sid, DOBU] if (sid in vmax.index and DOBU in vmax.columns) else np.nan
+        if (dp > 15) or (ep > 0.1) or (ne > 0.1):
+            cv.append(4)
+        elif (dp > 5) or (ep > 0) or (ne > 0):
+            cv.append(3)
+        elif (dp > 0) or (db > 0):
+            cv.append(2)
+        else:
+            mm_ = mapm.get(sid, np.nan)
+            cv.append(1 if (not pd.isna(mm_) and mm_ < 70) else 0)
+    s["cardio"] = cv
+    rs = []
+    for sid, v in zip(s.index, pf.reindex(s.index)):
+        if pd.isna(v):
+            rs.append(0)
+        elif v < 100 and sid in vent:
+            rs.append(4)
+        elif v < 200 and sid in vent:
+            rs.append(3)
+        elif v < 300:
+            rs.append(2)
+        elif v < 400:
+            rs.append(1)
+        else:
+            rs.append(0)
+    s["resp"] = rs
+    s["sofa_mc"] = s[["coag", "liver", "renal", "cns", "cardio", "resp"]].sum(axis=1)
+    po = s.loc[s.index.isin(mp.stay_id)]
+    av = pd.DataFrame({"Component": ["Platelets", "Bilirubin", "Creatinine", "Urine output", "GCS", "MAP",
+                                     "Vasopressor dose", "PaO2/FiO2 (lab or charted FiO2)"],
+                       "Patients with data, % (verified postoperative cohort)": [
+                           f"{100 * plt_.reindex(po.index).notna().mean():.1f}", f"{100 * bil.reindex(po.index).notna().mean():.1f}",
+                           f"{100 * cre.reindex(po.index).notna().mean():.1f}", f"{100 * uo.reindex(po.index).notna().mean():.1f}",
+                           f"{100 * gcs.reindex(po.index).notna().mean():.1f}", f"{100 * mapm.reindex(po.index).notna().mean():.1f}",
+                           f"{100 * pd.Series(po.index.isin(vmax.index)).mean():.1f}",
+                           f"{100 * pf.reindex(po.index).notna().mean():.1f}"]})
+    out(av.to_string(index=False))
+    m = mp.copy()
+    m["sofa_mc"] = m.stay_id.map(s.sofa_mc)
+    out(f"  First-day SOFA (MIMIC code definition), median (IQR): {med_iqr(m.sofa_mc)}; CAB {med_iqr(m[m.cab == 1].sofa_mc)}; "
+        f"no CAB {med_iqr(m[m.cab == 0].sofa_mc)}; Spearman with modified SOFA: {stats.spearmanr(m.sofa_mc, m.sofa, nan_policy='omit')[0]:.2f}")
+    m["E"] = (m.ev_cab == 1).astype(int)
+    c2 = [c if c != "sofa" else "sofa_mc" for c in covs]
+    rows = cox_table(m, "time_cab", "E", c2, "Cox for CAB with first-day SOFA (MIMIC code)")
+    mr, rc = reduced_covs(m)
+    rc = [c if c != "sofa" else "sofa_mc" for c in rc]
+    rows += cox_table(mr, "time_cab", "E", rc, "Reduced Cox with first-day SOFA (MIMIC code)")
+    import statsmodels.api as sm
+    c4 = [c if c != "sofa" else "sofa_mc" for c in cv4]
+    ml = m[["prolonged"] + c4].dropna()
+    lg = sm.Logit(ml.prolonged, sm.add_constant(ml[c4])).fit(disp=0)
+    ci = np.exp(lg.conf_int())
+    for c in c4:
+        rows.append({"Model": "Logistic for catheter >48 h with first-day SOFA (MIMIC code)", "Variable": c,
+                     "HR (95% CI)": f"OR {np.exp(lg.params[c]):.2f} ({ci.loc[c, 0]:.2f}–{ci.loc[c, 1]:.2f})", "p": fmt_p(lg.pvalues[c])})
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    SHEETS["T5a_sofa_availability"] = av
+    SHEETS["T5b_models_sofa_mc"] = t
+
+
+GAP = pd.Timedelta("24h")
+OPEN_END = pd.Timedelta("4h")
+
+
+def output_episodes(root, coh):
+    stays = set(coh.stay_id)
+    oe = scan(find(root, "outputevents.csv.gz"), ["stay_id", "charttime", "itemid", "value"],
+              lambda ch: ch[(ch.itemid == FOLEY_OUT) & ch.stay_id.isin(stays)], label="outputevents")
+    oe = oe.dropna(subset=["stay_id", "charttime"]).copy()
+    oe["stay_id"] = oe.stay_id.astype("int64")
+    oe["charttime"] = pd.to_datetime(oe.charttime)
+    oe = oe.sort_values(["stay_id", "charttime"]).reset_index(drop=True)
+    newrun = (oe.groupby("stay_id").charttime.diff() > GAP).astype(int)
+    oe["run"] = newrun.groupby(oe.stay_id).cumsum()
+    first = oe[oe.run == 0].groupby("stay_id").charttime.agg(["min", "max", "size"])
+    ep = first.rename(columns={"min": "cath_start", "max": "cath_end", "size": "n_out"}).reset_index()
+    ep["n_runs"] = ep.stay_id.map(oe.groupby("stay_id").run.max() + 1)
+    return ep
+
+
+def build(root, ctx, ep, flow):
+    import catheter_cab_analysis as cca
+    coh = ctx["coh"]
+    d = coh.merge(ep, on="stay_id")
+    flow.append(("Eligible surgical-service ICU stays", len(coh)))
+    flow.append(("Foley urine output charted", len(d)))
+    d["died_cath"] = d.deathtime.notna() & (d.deathtime <= d.cath_end + OPEN_END)
+    d["removed_icu"] = (~d.died_cath) & (d.cath_end < d.outtime - OPEN_END)
+    d["cath_stop"] = pd.to_datetime(np.where(d.died_cath, d.deathtime, d.cath_end))
+    d = d[d.cath_stop > d.cath_start].copy()
+    flow.append(("Episode longer than zero (at least two output entries)", len(d)))
+    d["dur_d"] = (d.cath_stop - d.cath_start).dt.total_seconds() / 86400
+    fu = d.cath_stop + pd.Timedelta("24h")
+    fu = fu.where(~(d.deathtime.notna() & (d.deathtime < fu)), d.deathtime)
+    d["fu_end"] = pd.to_datetime(np.where(d.removed_icu, fu, d.cath_stop))
+
+    pos, _, _, allspec = cca.cultures(root, set(d.subject_id))
+    x = d[["stay_id", "subject_id", "cath_start"]].merge(pos, on="subject_id")
+    pre = x[(x.t >= x.cath_start - pd.Timedelta("48h")) & (x.t < x.cath_start + pd.Timedelta("48h"))]
+    d = d[~d.stay_id.isin(pre.stay_id)].copy()
+    flow.append(("After excluding positive culture 48 h before to 48 h after the start", len(d)))
+
+    orp, pacu = cca.or_procedure_flag(root, coh), cca.pacu_flag(root, coh)
+    _, vent24, _ = cca.catheters(root, coh)
+    d["or_proc"] = d.stay_id.isin(orp).astype(int)
+    d["pacu"] = d.stay_id.isin(pacu).astype(int)
+    d["postop_confirmed"] = ((d.or_proc == 1) | (d.pacu == 1)).astype(int)
+    d = d[d.postop_confirmed == 1].copy()
+    flow.append(("Postoperative status verified (output-defined cohort)", len(d)))
+    d["proc_event"] = d.stay_id.isin(ctx["ep_ids"]).astype(int)
+    flow.append(("   with a Foley procedure event", int(d.proc_event.sum())))
+    flow.append(("   without a Foley procedure event", int((d.proc_event == 0).sum())))
+
+    dx = pd.read_csv(find(root, "diagnoses_icd.csv.gz"), dtype={"icd_code": "string"})
+    dm = dx[((dx.icd_version == 10) & dx.icd_code.str.match(r"E0[89]|E1[013]")) |
+            ((dx.icd_version == 9) & dx.icd_code.str.startswith("250"))].hadm_id
+    d["diabetes"] = d.hadm_id.isin(dm).astype(int)
+    d["female"] = (d.gender == "F").astype(int)
+    d["age10"] = d.anchor_age / 10
+    d["vent24"] = d.stay_id.isin(vent24).astype(int)
+    d["emergency"] = (~d.admission_type.fillna("").str.contains("ELECTIVE|SAME DAY", case=False)).astype(int)
+    d["svc"] = d.curr_service.map(cca.SVC).fillna("Other surgery")
+    d["periop"] = ((d.cath_start - d.intime) <= pd.Timedelta("6h")).astype(int)
+    yg = d.anchor_year_group.fillna("")
+    d["period_2014_2016"] = (yg == "2014 - 2016").astype(int)
+    d["period_2017_2022"] = yg.isin(["2017 - 2019", "2020 - 2022"]).astype(int)
+    d = cca.add_dummies(d)
+
+    ce = cca.chart_scan(root, d, [])
+    lb = cca.lab_scan(root, d)
+    sofa_s, _, _ = cca.sofa(d, ce, lb, root, vent24)
+    d["sofa"] = d.stay_id.map(sofa_s)
+    br = ce[ce.itemid.isin(cca.BRADEN) & (ce.charttime <= ce.intime + pd.Timedelta("24h"))]
+    bw = br.pivot_table(index=["stay_id", "charttime"], columns="itemid", values="valuenum", aggfunc="first").dropna()
+    if len(bw):
+        d["braden"] = d.stay_id.map(bw.sum(axis=1).reset_index().sort_values("charttime").groupby("stay_id")[0].first())
+    else:
+        d["braden"] = np.nan
+    d["braden_high"] = (d.braden <= 12).astype(float).where(d.braden.notna())
+
+    x = d[["stay_id", "subject_id", "cath_start", "fu_end"]].merge(pos, on="subject_id")
+    cab = x[(x.t >= x.cath_start + pd.Timedelta("48h")) & (x.t <= x.fu_end)]
+    cab1 = cab.sort_values("t").groupby("stay_id").t.first()
+    d["cab"] = d.stay_id.isin(cab1.index).astype(int)
+    d["cab_t"] = d.stay_id.map(cab1)
+    has = d.cab == 1
+    d["time_cab"] = np.where(has, (d.cab_t - d.cath_start).dt.total_seconds() / 86400,
+                             (d.fu_end - d.cath_start).dt.total_seconds() / 86400)
+    d["ev_cab"] = np.where(has, 1, np.where(d.removed_icu, 2, np.where(d.died_cath, 3, 0)))
+
+    s = d[["stay_id", "subject_id", "cath_start", "fu_end"]].merge(allspec, on="subject_id")
+    s = s[(s.t >= s.cath_start) & (s.t <= s.fu_end)]
+    d["n_cult"] = d.stay_id.map(s.groupby("stay_id").micro_specimen_id.nunique()).fillna(0).astype(int)
+    return d
+
+
+def neuro_trauma(g):
+    return ((g.get("Neurosurgery", 0) == 1) | (g.get("Trauma_surgery", 0) == 1))
+
+
+def describe(name, g):
+    ev = int((g.ev_cab == 1).sum())
+    T = g.time_cab.sum()
+    aj = aj_at(g.time_cab.values, g.ev_cab.values, 1, (7, 14)) if ev >= 10 else {7: "Not reported", 14: "Not reported"}
+    nc = g["n_cult"].sum() if "n_cult" in g else np.nan
+    row = {"Cohort": name, "Patients": sup(len(g)), "CAB events": sup(ev), "Days at risk": f"{T:.0f}",
+           "CAB per 1000 days at risk (95% CI)": rate_str(ev, T) if ev >= 10 else "Not reported",
+           "Aalen–Johansen day 7, %": aj[7], "Aalen–Johansen day 14, %": aj[14],
+           "Catheter days, median (IQR)": med_iqr(g.dur_d),
+           "Removed in the ICU, %": f"{100 * g.removed_icu.mean():.1f}",
+           "Female, %": f"{100 * g.female.mean():.1f}",
+           "Neurosurgery or trauma surgery, %": f"{100 * neuro_trauma(g).mean():.1f}",
+           "Perioperative start, %": f"{100 * g.periop.mean():.1f}",
+           "Modified SOFA, median (IQR)": med_iqr(g.sofa),
+           "Patients with >=1 urine culture, n (%)": npct(int((g["n_cult"] > 0).sum()), len(g)) if "n_cult" in g else "-",
+           "Cultures per 1000 days at risk (95% CI)": rate_str(int(nc), T) if "n_cult" in g else "-"}
+    return row
+
+
+@block("B4. OUTPUT-DEFINED EPISODES, COHORT FLOW: CATHETER EPISODES DEFINED FROM FOLEY URINE OUTPUT")
+def u_flow(flow, ep):
+    t = pd.DataFrame([{"Step": k, "n": sup(v)} for k, v in flow])
+    out(t.to_string(index=False))
+    out(f"  Stays with more than one output run (gap >24 h; only the first run used): "
+        f"{npct(int((ep.n_runs > 1).sum()), len(ep))}")
+    SHEETS["U1_flow"] = t
+
+
+@block("B5. OUTPUT-DEFINED EPISODES, CAB INCIDENCE: MAIN ANALYSIS VS OUTPUT-DEFINED EPISODES (VERIFIED POSTOPERATIVE)")
+def u_incidence(ctx, d):
+    import catheter_cab_analysis as cca
+    mp = ctx["mp"].copy()
+    if "svc" in mp and "Neurosurgery" not in mp:
+        mp = cca.add_dummies(mp)
+    if "fu_end" in mp:
+        s = mp[["stay_id", "subject_id", "cath_start", "fu_end"]].merge(ctx["allspec"], on="subject_id")
+        s = s[(s.t >= s.cath_start) & (s.t <= s.fu_end)]
+        mp["n_cult"] = mp.stay_id.map(s.groupby("stay_id").micro_specimen_id.nunique()).fillna(0).astype(int)
+    rows = [describe("Main analysis: procedure-defined episodes", mp),
+            describe("Output-defined episodes, all", d),
+            describe("Output-defined, stays without a procedure event", d[d.proc_event == 0]),
+            describe("Output-defined, stays with a procedure event", d[d.proc_event == 1])]
+    t = pd.DataFrame(rows)
+    out(t.T.to_string(header=False))
+    SHEETS["U2_incidence"] = t
+    out("\n  End of follow-up, output-defined episodes (all): " + ", ".join(
+        f"{lbl} {npct(int((d.ev_cab == k).sum()), len(d))}" for k, lbl in
+        [(1, "CAB"), (2, "removal in ICU"), (3, "death"), (0, "ICU discharge with catheter")]))
+    # culture rate ratio, stays without vs with a procedure event
+    try:
+        import statsmodels.api as sm
+        g = d[d.time_cab > 0]
+        X = sm.add_constant(pd.DataFrame({"no_proc_event": (g.proc_event == 0).astype(int)}))
+        f = sm.GLM(g.n_cult, X, family=sm.families.Poisson(), offset=np.log(g.time_cab)).fit(cov_type="HC0")
+        rr, lo, hi = np.exp(f.params.iloc[1]), *np.exp(f.conf_int().iloc[1])
+        out(f"  Urine culture rate ratio, no procedure event vs procedure event: {rr:.2f} ({lo:.2f}–{hi:.2f})")
+    except Exception as ex:
+        out(f"  culture rate ratio not computed ({ex})")
+
+
+@block("B6. OUTPUT-DEFINED EPISODES, COX MODELS IN OUTPUT-DEFINED EPISODES (VERIFIED POSTOPERATIVE)")
+def u_cox(ctx, d):
+    m = d.copy()
+    m["E"] = (m.ev_cab == 1).astype(int)
+    rows = []
+    covs = [c for c in ctx["COVS"] if c in m.columns]
+    if m.E.sum() >= 20:
+        rows += cox_table(m, "time_cab", "E", covs, "Full model, output-defined episodes")
+    for lbl, g in [("all", m), ("stays without a procedure event", m[m.proc_event == 0]),
+                   ("stays with a procedure event", m[m.proc_event == 1])]:
+        if g.E.sum() >= 20:
+            gr, rc = reduced_covs(g)
+            rows += cox_table(gr, "time_cab", "E", rc, f"Reduced model, {lbl}")
+        else:
+            out(f"  {lbl}: fewer than 20 events, reduced model not fitted")
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    SHEETS["U3_cox"] = t
+
+
+@block("B7. OUTPUT-DEFINED EPISODES, AGREEMENT WITH PROCEDURE-DEFINED EPISODES (STAYS IN BOTH VERIFIED COHORTS)")
+def u_agree(ctx, d):
+    pd_ = ctx["mp"][["stay_id", "cath_start", "cath_stop", "dur_d", "cab"]]
+    b = d.merge(pd_, on="stay_id", suffixes=("", "_proc"))
+    out(f"  Stays in both cohorts: {sup(len(b))}")
+    if not len(b):
+        return
+    ds = (b.cath_start - b.cath_start_proc).dt.total_seconds() / 3600
+    de = (b.cath_stop - b.cath_stop_proc).dt.total_seconds() / 3600
+    rho = stats.spearmanr(b.dur_d, b.dur_d_proc).correlation
+    rows = [{"Measure": "Start, output minus procedure (h), median (IQR)", "Value": med_iqr(ds)},
+            {"Measure": "Start within ±6 h, n (%)", "Value": npct(int((ds.abs() <= 6).sum()), len(b))},
+            {"Measure": "First output >1 h before documented insertion, n (%)", "Value": npct(int((ds < -1).sum()), len(b))},
+            {"Measure": "End, output minus procedure (h), median (IQR)", "Value": med_iqr(de)},
+            {"Measure": "End within ±6 h, n (%)", "Value": npct(int((de.abs() <= 6).sum()), len(b))},
+            {"Measure": "Catheter days, output-defined, median (IQR)", "Value": med_iqr(b.dur_d)},
+            {"Measure": "Catheter days, procedure-defined, median (IQR)", "Value": med_iqr(b.dur_d_proc)},
+            {"Measure": "Spearman correlation of catheter days", "Value": f"{rho:.2f}"},
+            {"Measure": "CAB in both definitions", "Value": sup(int(((b.cab == 1) & (b.cab_proc == 1)).sum()))},
+            {"Measure": "CAB in output-defined only", "Value": sup(int(((b.cab == 1) & (b.cab_proc == 0)).sum()))},
+            {"Measure": "CAB in procedure-defined only", "Value": sup(int(((b.cab == 0) & (b.cab_proc == 1)).sum()))}]
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    SHEETS["U4_agreement"] = t
+
+
 # ======================================================================
 def run_all(ctx, root):
     mp, full = ctx["mp"], ctx["d"]
+    # A  follow-up and catheter exposure
     r_removal_rule(mp)
-    r_documentation(root, ctx["coh"], ctx["ep_ids"], mp)
     r_cab_discharge(mp, full)
     r_prolonged_known(mp, ctx["cv4"])
-    r_landmark_competing(mp, ctx["base"], ctx["SDUM"])
-    r_recath_competing(ctx["rm"])
-    r_antibiotics_sofa(root, mp, ctx["COVS"])
+    t_removal_competing(mp, ctx["cv4"])
+    # B  catheter identification and cohort definition
+    r_documentation(root, ctx["coh"], ctx["ep_ids"], mp)
+    t_triangulation(root, ctx["coh"], ctx["ep_ids"])
+    t_verification(mp, ctx["COVS"])
+    try:
+        flow = []
+        ep = output_episodes(root, ctx["coh"])
+        d_out = build(root, ctx, ep, flow)
+        u_flow(flow, ep)
+        u_incidence(ctx, d_out)
+        u_cox(ctx, d_out)
+        u_agree(ctx, d_out)
+    except Exception:
+        out("  !! OUTPUT-DEFINED EPISODES FAILED:\n" + traceback.format_exc())
+    # C  culture sampling
     r_culture_intensity(mp, ctx["allspec"], ctx["SDUM"])
+    t_cultured(mp, ctx["allspec"], ctx["COVS"])
     r_organisms(mp, ctx["cab"])
+    # D  confounding and model specification
+    r_antibiotics_sofa(root, mp, ctx["COVS"])
+    t_sofa_mc(root, full, mp, ctx["COVS"], ctx["cv4"])
     r_unadjusted(mp, ctx["COVS"], ctx["cv4"], ctx["SDUM"])
     r_table1(mp)
+    # E  nursing care processes
+    r_landmark_competing(mp, ctx["base"], ctx["SDUM"])
+    r_recath_competing(ctx["rm"])
     odir = Path(ctx.get("odir", Path(__file__).with_name("results")))
     odir.mkdir(exist_ok=True)
     (odir / "revision_summary.txt").write_text("\n".join(LOG), encoding="utf-8")
