@@ -483,7 +483,8 @@ def r_table1(mp):
     rows = []
     for lab, col in [("Surgical service", "svc"), ("ICU type", "icu_type"), ("Calendar period (3 groups)", "period3")]:
         m = mp.copy()
-        m["period3"] = m.anchor_year_group.replace({"2017 - 2019": "2017 - 2022", "2020 - 2022": "2017 - 2022"})
+        m["period3"] = m.anchor_year_group.replace({"2008 - 2010": "2008 - 2013", "2011 - 2013": "2008 - 2013",
+                                                   "2017 - 2019": "2017 - 2022", "2020 - 2022": "2017 - 2022"})
         tab = pd.crosstab(m[col], m.cab)
         chi = stats.chi2_contingency(tab)
         rows.append({"Variable": lab, "Chi-square p": fmt_p(chi[1]), "Min expected count": f"{chi[3].min():.1f}"})
