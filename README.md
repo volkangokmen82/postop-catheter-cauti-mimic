@@ -26,13 +26,14 @@ Results are written to `results/` next to the script: a summary text file, Excel
 - **Methods:** incidence per 1000 catheter-days, calendar catheter-days and days at risk; Kaplan–Meier and Aalen–Johansen cumulative incidence; cause-specific Cox model with modified first-24-h SOFA and calendar period, E-values and stability checks (bootstrap, optimism-corrected C-index, reduced, ridge-penalised and SOFA-free models); logistic model for catheter duration >48 h; mobilisation–removal temporal order, time-dependent Cox and 24-h landmark analyses; re-catheterisation with complete 48-h follow-up and a censored Cox model; nursing process indicators.
 
 ## Revision (round 1) analyses
-`revision_analyses.py` contains all analyses added in response to the three reviewers and is called automatically at the end of `catheter_cab_analysis.py`. The analyses are grouped by question; the docstring at the top of the file maps each block to the reviewer comments and supplementary tables it answers.
+`revision_analyses.py` contains all analyses added in response to the Academic Editor and the three reviewers and is called automatically at the end of `catheter_cab_analysis.py`. The analyses are grouped by question; the docstring at the top of the file maps each block to the reviewer comments and supplementary tables it answers.
 
 - **A. Follow-up and catheter exposure:** rule defining removal in the ICU; Aalen–Johansen estimates with ICU discharge with the catheter in place as a competing event; prolonged catheterisation in patients with known status at 48 h; time to removal in the ICU with ICU discharge and death as competing events (Tables S4, S14, S16).
 - **B. Catheter identification and cohort definition:** catheter documentation by calendar period and service; validation of insertion times against Foley urine output (outputevents 226559); stays with Foley urine output but no Foley procedure event; results by postoperative verification criterion; a sensitivity analysis with catheter episodes defined from charted Foley urine output (Tables S11, S17, S19).
-- **C. Culture sampling:** urine cultures per 1000 days at risk with Poisson regression; cultures by insertion type and the Cox model restricted to cultured patients; organisms at the first CAB (Tables S3, S12, S15).
+- **C. Culture sampling:** urine cultures per 1000 days at risk with Poisson regression; cultures by insertion type and the Cox model restricted to cultured patients; organisms at the first CAB; culture timing and testing by catheter duration and patient group (Tables S3, S12, S15, S20).
 - **D. Confounding and model specification:** time-varying intravenous antibiotic exposure and a four-component SOFA score; a first-day SOFA score following the MIMIC Code Repository definition; unadjusted estimates; p values for Table 1 (Tables S6, S13, S18).
-- **E. Nursing care processes:** mobilisation landmark and re-catheterisation analyses with ICU discharge as a competing event (Tables S7, S8).
+- **E. Nursing care processes:** mobilisation landmark and re-catheterisation analyses with ICU discharge as a competing event; patients with and without complete 48-h follow-up and an inverse probability of censoring weighted estimate (Tables S7, S8, S21).
+- **F. Figures:** revised Figure 2 (Aalen–Johansen curves, first 48 h marked as a period in which CAB cannot occur).
 
 Other changes to the main script: ICD-10-CM diabetes codes E08–E11 and E13; numbers at risk counted at the start of each interval (≥) in the interval table.
 
@@ -40,7 +41,10 @@ The main script saves `results/rev_cache.pkl` before the revision block, so the 
 ```
 python revision_analyses.py --root <path-to-MIMIC-IV> --cache results/rev_cache.pkl
 ```
-Output: `results/revision_summary.txt` and `results/revision_tables.xlsx`. The cache contains row-level MIMIC-IV data: keep it local and do not commit it.
+Single blocks can be run with `--only`, e.g. `--only C4,E3,F1` (output: `results/revision_new_blocks.txt`). Output of a full run: `results/revision_summary.txt` and `results/revision_tables.xlsx`. The cache contains row-level MIMIC-IV data: keep it local and do not commit it.
+
+## Version
+Release v1.1 is the version of the code used for the article (manuscript nursrep-4712257, revision 1).
 
 ## License
 MIT License (code only). MIMIC-IV data remain subject to the PhysioNet Credentialed Health Data License.
