@@ -7,7 +7,7 @@ script, so that a failure here does not require re-reading the whole database:
 
     python revision_analyses.py --root <path-to-MIMIC-IV> --cache results/rev_cache.pkl
 
-Analyses, grouped by question (reviewer comments addressed in brackets: R1/R2/R3 = Reviewer 1/2/3)
+Analyses, grouped by question (comments addressed in brackets: R1/R2/R3 = Reviewer 1/2/3; Editor = Academic Editor)
   A  Follow-up and catheter exposure
      A1 rule for removal in the ICU, follow-up of catheters <=48 h            [R1, R2]   Table S4 note
      A2 CAB with ICU discharge as a competing event                           [R1, R2]   Table S4
@@ -22,6 +22,7 @@ Analyses, grouped by question (reviewer comments addressed in brackets: R1/R2/R3
      C1 urine cultures per 1000 days at risk, Poisson rate ratios             [R1, R2]   Table S12
      C2 cultures by insertion type; Cox model in cultured patients            [R3]       Table S15
      C3 organisms at the first CAB                                            [R2]       Table S3
+     C4 culture timing, culture testing by catheter duration and patient group [Editor]  Table S20
   D  Confounding and model specification
      D1 time-varying antibiotics; four-component SOFA                         [R1, R2]   Table S6
      D2 first-day SOFA, MIMIC Code Repository definition                      [R3]       Table S18
@@ -30,6 +31,9 @@ Analyses, grouped by question (reviewer comments addressed in brackets: R1/R2/R3
   E  Nursing care processes
      E1 mobilisation landmark with ICU discharge as a competing event         [R1, R3]   Table S7
      E2 re-catheterisation with ICU discharge and death as competing events   [R1]       Table S8
+     E3 complete vs incomplete re-catheterisation follow-up; IPCW             [Editor]   Table S21
+  F  Figures
+     F1 revised Figure 2 (Aalen-Johansen curves; first 48 h marked)           [Editor, R1, R3] Figure 2
 Every block runs inside its own try/except; a failing block prints its error and the rest continue.
 Counts below 10 are suppressed. Output: results/revision_summary.txt and results/revision_tables.xlsx
 """
@@ -318,6 +322,55 @@ def r_recath_competing(rm):
     out(t.to_string(index=False))
     out(f"  Complete 48-h follow-up: {npct(r.complete48.sum(), len(r))}")
     SHEETS["S8_recath_competing"] = t
+
+
+@block("C4. URINE CULTURE TESTING PATTERNS: TIMING, CATHETER DURATION AND PATIENT GROUP (Table S20)")
+def t_culture_patterns(mp, allspec):
+    m = mp.copy()
+    m["fu_d"] = (m.fu_end - m.cath_start).dt.total_seconds() / 86400
+    s = m[["stay_id", "subject_id", "cath_start", "fu_end"]].merge(allspec, on="subject_id")
+    s = s[(s.t >= s.cath_start) & (s.t <= s.fu_end)].drop_duplicates(["stay_id", "micro_specimen_id"]).copy()
+    s["day"] = (s.t - s.cath_start).dt.total_seconds() / 86400
+    m["n_cult"] = m.stay_id.map(s.groupby("stay_id").size()).fillna(0).astype(int)
+    m["n_win"] = m.stay_id.map(s[s.day > 2].groupby("stay_id").size()).fillna(0).astype(int)
+    first = s.groupby("stay_id").day.min()
+    out(f"  Patients with >=1 urine culture during follow-up: {npct(int((m.n_cult > 0).sum()), len(m))}; "
+        f"cultures: {sup(len(s))}; cultures per tested patient, median (IQR): {med_iqr(m.n_cult[m.n_cult > 0])}")
+    out(f"  First culture, days after insertion, median (IQR): {med_iqr(first)}; first culture within 48 h: "
+        f"{npct(int((first <= 2).sum()), len(first))}")
+    out(f"  Patients with >=1 culture more than 48 h after insertion (the CAB window): {npct(int((m.n_win > 0).sum()), len(m))}")
+    rows = []
+    for a, b, lab in [(0, 2, "Day 0-2 (CAB not possible)"), (2, 4, "Day >2-4"), (4, 7, "Day >4-7"), (7, np.inf, "Day >7")]:
+        days = float((np.clip(m.fu_d, a, b) - a).clip(lower=0).sum())
+        k = int(((s.day >= a) & (s.day < b)).sum())
+        rows.append({"Catheter-time interval": lab, "Cultures": sup(k), "Days at risk": f"{days:.0f}",
+                     "Cultures per 1000 days at risk (95% CI)": rate_str(k, days)})
+    t1 = pd.DataFrame(rows)
+    out("  Cultures by interval of catheter time (all patients; follow-up to removal + 24 h, ICU discharge or death):")
+    out(t1.to_string(index=False))
+    m["dcat"] = pd.cut(m.dur_d, [-1, 2, 4, 7, np.inf], labels=["<=2 days", ">2-4 days", ">4-7 days", ">7 days"])
+    m["nt"] = ((m.get("Neurosurgery", 0) == 1) | (m.get("Trauma_surgery", 0) == 1)).astype(int)
+    groups = [("Total", m)]
+    groups += [(f"Catheter {c}", m[m.dcat == c]) for c in ["<=2 days", ">2-4 days", ">4-7 days", ">7 days"]]
+    groups += [("Female", m[m.female == 1]), ("Male", m[m.female == 0])]
+    groups += [(f"Service: {v}", m[m.svc == v]) for v in ["General surgery", "Cardiac surgery", "Neurosurgery", "Trauma surgery", "Other surgery"]]
+    groups += [("Neurosurgery or trauma surgery", m[m.nt == 1]), ("Other services", m[m.nt == 0])]
+    rows = []
+    for lab, g in groups:
+        nw = int((g.n_win > 0).sum()); ev = int((g.ev_cab == 1).sum())
+        fd = first[first.index.isin(g.stay_id)]
+        days = float(g.fu_d.sum()); k = int(g.n_cult.sum())
+        rows.append({"Group": lab, "Patients": sup(len(g)),
+                     ">=1 culture, n (%)": npct(int((g.n_cult > 0).sum()), len(g)),
+                     ">=1 culture >48 h after insertion, n (%)": npct(nw, len(g)),
+                     "Cultures per 1000 follow-up days (95% CI)": rate_str(k, days),
+                     "First culture, day, median (IQR)": med_iqr(fd) if len(fd) >= 10 else "Not reported",
+                     "CAB, n": sup(ev),
+                     "CAB among patients cultured >48 h, %": (f"{100 * ev / nw:.1f}" if ev >= 10 and nw else "Not reported")})
+    t2 = pd.DataFrame(rows)
+    out(t2.to_string(index=False))
+    SHEETS["S20_culture_timing"] = t1
+    SHEETS["S20_culture_groups"] = t2
 
 
 @block("D1. ANTIBIOTICS (time-varying) AND FOUR-COMPONENT SOFA (Table S6 addition)")
@@ -961,6 +1014,137 @@ def u_agree(ctx, d):
     SHEETS["U4_agreement"] = t
 
 
+@block("E3. RE-CATHETERISATION: PATIENTS WITH AND WITHOUT COMPLETE 48-h FOLLOW-UP (Table S21)")
+def r_recath_selection(rm, sdum):
+    import statsmodels.api as sm
+    r = rm.copy()
+    r["rem_d"] = (r.rem_t - r.cath_start).dt.total_seconds() / 86400
+    inc = r[r.complete48 == 0]
+    died = int(inc.death48.sum())
+    out(f"  Complete 48-h follow-up: {npct(int(r.complete48.sum()), len(r))}; incomplete: {sup(len(inc))} "
+        f"(ICU discharge alive within 48 h {npct(len(inc) - died, len(inc))}; death within 48 h {npct(died, len(inc))})")
+    out(f"  Re-catheterisation documented before leaving the ICU among patients with incomplete follow-up: "
+        f"{npct(int(inc.recath.sum()), len(inc))}")
+    def cont(v, f):
+        a, b = r.loc[r.complete48 == 1, v].dropna(), r.loc[r.complete48 == 0, v].dropna()
+        if f == "mean":
+            return (f"{a.mean():.1f} ± {a.std():.1f}", f"{b.mean():.1f} ± {b.std():.1f}", fmt_p(stats.ttest_ind(a, b, equal_var=False).pvalue))
+        return (med_iqr(a), med_iqr(b), fmt_p(stats.mannwhitneyu(a, b).pvalue))
+    def binr(mask):
+        tab = pd.crosstab(r.complete48, mask)
+        p = stats.chi2_contingency(tab)[1] if tab.shape == (2, 2) else np.nan
+        a = mask[r.complete48 == 1]; b = mask[r.complete48 == 0]
+        return (npct(int(a.sum()), len(a)), npct(int(b.sum()), len(b)), fmt_p(p))
+    rows = [("Patients, n", sup(int(r.complete48.sum())), sup(len(inc)), "")]
+    rows.append(("Age, years, mean ± SD", *cont("anchor_age", "mean")))
+    rows.append(("Female sex, n (%)", *binr(r.female == 1)))
+    rows.append(("Emergency admission, n (%)", *binr(r.emergency == 1)))
+    rows.append(("Invasive MV within 24 h, n (%)", *binr(r.vent24 == 1)))
+    rows.append(("Braden score <=12, n (%)", *binr(r.braden_high == 1)))
+    rows.append(("Modified SOFA score, median (IQR)", *cont("sofa", "median")))
+    rows.append(("Removal within 48 h, n (%)", *binr(r.early_rm == 1)))
+    rows.append(("Time from insertion to removal, days, median (IQR)", *cont("rem_d", "median")))
+    tab = pd.crosstab(r.svc, r.complete48)
+    psvc = fmt_p(stats.chi2_contingency(tab)[1])
+    for v in ["General surgery", "Cardiac surgery", "Neurosurgery", "Trauma surgery", "Other surgery"]:
+        mk = r.svc == v
+        a, b = mk[r.complete48 == 1], mk[r.complete48 == 0]
+        rows.append((f"Service: {v}, n (%)", npct(int(a.sum()), len(a)), npct(int(b.sum()), len(b)), psvc if v == "General surgery" else ""))
+    rows.append(("Re-catheterisation within 48 h, n (%)", *binr(r.recath == 1)))
+    t = pd.DataFrame(rows, columns=["Characteristic", "Complete 48-h follow-up", "Incomplete follow-up", "p"])
+    out(t.to_string(index=False))
+    SHEETS["S21_recath_selection"] = t
+    # inverse probability of censoring weighting
+    cvr = ["early_rm", "age10", "female", "emergency", "vent24", "sofa"] + list(sdum)
+    d = r[["complete48", "recath"] + cvr].dropna()
+    ps = sm.Logit(d.complete48, sm.add_constant(d[cvr])).fit(disp=0)
+    pr = ps.predict(sm.add_constant(d[cvr]))
+    out(f"  Model for complete follow-up: C statistic {roc_auc(d.complete48.values, pr.values):.3f}; OR for removal within 48 h "
+        f"{np.exp(ps.params['early_rm']):.2f} ({np.exp(ps.conf_int().loc['early_rm', 0]):.2f}–{np.exp(ps.conf_int().loc['early_rm', 1]):.2f})")
+    c = d[d.complete48 == 1].copy()
+    w = (d.complete48.mean() / pr[d.complete48 == 1]).values
+    c["w"] = w
+    out(f"  Stabilised weights: median {np.median(w):.2f}, range {w.min():.2f}–{w.max():.2f}")
+    un = sm.Logit(c.recath, sm.add_constant(c[cvr])).fit(disp=0)
+    wt = sm.GLM(c.recath, sm.add_constant(c[cvr]), family=sm.families.Binomial(), var_weights=c.w).fit(cov_type="HC0")
+    for lab, f in [("Complete follow-up, unweighted", un), ("Complete follow-up, IPCW", wt)]:
+        o = np.exp(f.params["early_rm"]); lo, hi = np.exp(f.conf_int().loc["early_rm"])
+        out(f"  {lab}: adjusted OR for re-catheterisation, removal within 48 h vs later {o:.2f} ({lo:.2f}–{hi:.2f}), p={fmt_p(f.pvalues['early_rm'])}")
+
+
+def roc_auc(y, p):
+    from scipy.stats import rankdata
+    rk = rankdata(p); n1 = y.sum(); n0 = len(y) - n1
+    return (rk[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
+
+
+@block("F1. REVISED FIGURE 2 (CUMULATIVE INCIDENCE AND INTERVAL INCIDENCE OF CAB)")
+def f_figure2(mp, odir):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from lifelines import AalenJohansenFitter
+    BLUE, ORANGE, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#0b0b0b", "#52514e", "#e4e3df"
+    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 8, "axes.edgecolor": MUTED, "axes.labelcolor": INK,
+                         "xtick.color": MUTED, "ytick.color": MUTED, "axes.spines.top": False, "axes.spines.right": False})
+    T = mp.time_cab.values
+    ev1 = mp.ev_cab.values.copy()
+    ev2 = ev1.copy(); ev2[ev2 == 0] = 4
+    tmax = max([u for u in np.sort(T) if (T >= u).sum() >= 10] or [14])
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(7.2, 3.4), dpi=600)
+    ymax = 0.0
+    for ev, col, ls, lab in [(ev1, BLUE, "-", "ICU discharge censored"),
+                             (ev2, ORANGE, "--", "ICU discharge as a competing event")]:
+        aj = AalenJohansenFitter(calculate_variance=True, seed=1).fit(pd.Series(T), pd.Series(ev), event_of_interest=1)
+        cd = aj.cumulative_density_.loc[:tmax]
+        ci = getattr(aj, "confidence_interval_cumulative_density_", None)
+        if ci is not None:
+            ci = ci.ffill().fillna(0).loc[:tmax]
+            a1.fill_between(ci.index, 100 * ci.min(axis=1), 100 * ci.max(axis=1), step="post", color=col, alpha=.15, lw=0)
+        a1.step(cd.index, 100 * cd.iloc[:, 0], where="post", color=col, lw=1.6, ls=ls, label=lab)
+        ymax = max(ymax, 100 * (ci.max(axis=1).max() if ci is not None else cd.iloc[:, 0].max()))
+        out(f"  {lab}: day 14 {100 * cd.loc[:14].iloc[-1, 0]:.2f}%")
+    a1.axvspan(0, 2, color="#efefec", lw=0, zorder=0)
+    ytop1 = max(3.0, np.ceil(ymax * 1.35 * 2) / 2)
+    a1.text(1, ytop1 * .97, "CAB not\npossible by\ndefinition", ha="center", va="top", fontsize=6.2, color=MUTED)
+    a1.set_xlim(0, 14); a1.set_ylim(0, ytop1); a1.set_xticks(range(0, 15, 2))
+    a1.set_xlabel("Days since catheter insertion"); a1.set_ylabel("Cumulative incidence of CAB (%)")
+    a1.legend(loc="upper right", fontsize=6.5, frameon=False, handlelength=2.2,
+              title="Aalen–Johansen; removal and death competing", title_fontsize=6.5)
+    a1.grid(axis="y", color=GRID, lw=.6); a1.set_axisbelow(True)
+    a1.set_title("A", loc="left", fontweight="bold", fontsize=10)
+    for kd in range(0, 15, 2):
+        a1.annotate(sup(int((T >= kd).sum())), (kd, 0), xycoords=("data", "axes fraction"), xytext=(0, -34),
+                    textcoords="offset points", ha="center", fontsize=6, color=MUTED)
+    a1.annotate("At risk", (0, 0), xycoords=("data", "axes fraction"), xytext=(-14, -34), textcoords="offset points",
+                ha="right", fontsize=6, color=MUTED)
+    edges = [2, 3, 5, 6, 8, float(T.max()) + 1e-9]
+    rows = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        k = int(((T >= a) & (T < b) & (ev1 == 1)).sum())
+        days = float((np.clip(T, a, b) - a).clip(min=0).sum())
+        rt, lo, hi = poisson_ci(k, days)
+        rows.append((a, b, k, days, rt, lo, hi))
+        out(f"  Interval day {a:g}-{'' if b > 99 else int(b)}: events {sup(k)}, days at risk {days:.0f}, rate {rt:.2f} ({lo:.2f}–{hi:.2f})")
+    a2.axvspan(0, 2, color="#efefec", lw=0, zorder=0)
+    ytop2 = max(r_[6] for r_ in rows) * 1.08
+    a2.text(1, ytop2 * .97, "CAB not\npossible by\ndefinition", ha="center", va="top", fontsize=6.2, color=MUTED)
+    for a, b, k, days, rt, lo, hi in rows:
+        x1 = min(b, 14)
+        a2.fill_between([a, x1], lo, hi, color=BLUE, alpha=.15, lw=0)
+        a2.plot([a, x1], [rt, rt], color=BLUE, lw=1.8)
+    a2.set_xlim(0, 14); a2.set_xticks(range(0, 15, 2)); a2.set_ylim(0, ytop2)
+    a2.set_xlabel("Days since catheter insertion"); a2.set_ylabel("CAB per 1000 days at risk")
+    a2.text(14, ytop2 * .97, "last interval: day ≥8", color=MUTED, fontsize=6.5, ha="right", va="top")
+    a2.grid(axis="y", color=GRID, lw=.6); a2.set_axisbelow(True)
+    a2.set_title("B", loc="left", fontweight="bold", fontsize=10)
+    fig.tight_layout(w_pad=2.5)
+    for ext in ("png", "tiff"):
+        fig.savefig(Path(odir) / f"Figure2_revised.{ext}", bbox_inches="tight", dpi=600)
+    plt.close(fig)
+    out(f"  Saved: {Path(odir) / 'Figure2_revised.png'} (and .tiff)")
+
+
 # ======================================================================
 def run_all(ctx, root):
     mp, full = ctx["mp"], ctx["d"]
@@ -987,6 +1171,7 @@ def run_all(ctx, root):
     r_culture_intensity(mp, ctx["allspec"], ctx["SDUM"])
     t_cultured(mp, ctx["allspec"], ctx["COVS"])
     r_organisms(mp, ctx["cab"])
+    t_culture_patterns(mp, ctx["allspec"])
     # D  confounding and model specification
     r_antibiotics_sofa(root, mp, ctx["COVS"])
     t_sofa_mc(root, full, mp, ctx["COVS"], ctx["cv4"])
@@ -995,6 +1180,9 @@ def run_all(ctx, root):
     # E  nursing care processes
     r_landmark_competing(mp, ctx["base"], ctx["SDUM"])
     r_recath_competing(ctx["rm"])
+    r_recath_selection(ctx["rm"], ctx["SDUM"])
+    # F  revised figure
+    f_figure2(mp, ctx.get("odir", Path(__file__).with_name("results")))
     odir = Path(ctx.get("odir", Path(__file__).with_name("results")))
     odir.mkdir(exist_ok=True)
     (odir / "revision_summary.txt").write_text("\n".join(LOG), encoding="utf-8")
@@ -1008,7 +1196,22 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
     ap.add_argument("--cache", default=str(Path(__file__).with_name("results") / "rev_cache.pkl"))
+    ap.add_argument("--only", default="", help="comma-separated block letters to run, e.g. C4,E3,F1 (default: all)")
     a = ap.parse_args()
     with open(a.cache, "rb") as fh:
         ctx = pickle.load(fh)
-    run_all(ctx, a.root)
+    if a.only:
+        sel = {x.strip().upper() for x in a.only.split(",")}
+        mp = ctx["mp"]
+        if "C4" in sel:
+            t_culture_patterns(mp, ctx["allspec"])
+        if "E3" in sel:
+            r_recath_selection(ctx["rm"], ctx["SDUM"])
+        if "F1" in sel:
+            f_figure2(mp, ctx.get("odir", Path(__file__).with_name("results")))
+        odir = Path(ctx.get("odir", Path(__file__).with_name("results")))
+        odir.mkdir(exist_ok=True)
+        (odir / "revision_new_blocks.txt").write_text("\n".join(LOG), encoding="utf-8")
+        print(f"\nResults: {odir / 'revision_new_blocks.txt'}")
+    else:
+        run_all(ctx, a.root)
