@@ -34,6 +34,7 @@ Results are written to `results/` next to the script: a summary text file, Excel
 - **D. Confounding and model specification:** time-varying intravenous antibiotic exposure and a four-component SOFA score; a first-day SOFA score following the MIMIC Code Repository definition; unadjusted estimates; p values for Table 1 (Tables S6, S13, S18).
 - **E. Nursing care processes:** mobilisation landmark and re-catheterisation analyses with ICU discharge as a competing event; patients with and without complete 48-h follow-up and an inverse probability of censoring weighted estimate (Tables S7, S8, S21).
 - **F. Figures:** revised Figure 2 (Aalen–Johansen curves, first 48 h marked as a period in which CAB cannot occur).
+- **G. Second-round additions:** mobilisation with commode transfers excluded (Table S7, block G1) and urine culture rates with all follow-up days as the denominator, harmonised with Table S20 (Table S12, block G2). G1 reads `chartevents` again and therefore needs `--root`.
 
 Other changes to the main script: ICD-10-CM diabetes codes E08–E11 and E13; numbers at risk counted at the start of each interval (≥) in the interval table.
 
@@ -41,10 +42,10 @@ The main script saves `results/rev_cache.pkl` before the revision block, so the 
 ```
 python revision_analyses.py --root <path-to-MIMIC-IV> --cache results/rev_cache.pkl
 ```
-Single blocks can be run with `--only`, e.g. `--only C4,E3,F1` (output: `results/revision_new_blocks.txt`). Output of a full run: `results/revision_summary.txt` and `results/revision_tables.xlsx`. The cache contains row-level MIMIC-IV data: keep it local and do not commit it.
+Single blocks can be run with `--only`, e.g. `--only C4,E3,F1` or `--only G1,G2` (output: `results/revision_new_blocks.txt`). Output of a full run: `results/revision_summary.txt` and `results/revision_tables.xlsx`. The cache contains row-level MIMIC-IV data: keep it local and do not commit it.
 
 ## Version
-Release v1.1 is the version of the code used for the article (manuscript nursrep-4712257, revision 1).
+Release v1.2 is the version of the code used for the article (manuscript nursrep-4712257, revision 2). Release v1.1 corresponds to revision 1.
 
 ## License
 MIT License (code only). MIMIC-IV data remain subject to the PhysioNet Credentialed Health Data License.
