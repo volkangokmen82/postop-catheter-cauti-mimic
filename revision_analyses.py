@@ -34,6 +34,9 @@ Analyses, grouped by question (comments addressed in brackets: R1/R2/R3 = Review
      E3 complete vs incomplete re-catheterisation follow-up; IPCW             [Editor]   Table S21
   F  Figures
      F1 revised Figure 2 (Aalen-Johansen curves; first 48 h marked)           [Editor, R1, R3] Figure 2
+  G  Second-round additions
+     G1 mobilisation with commode transfers excluded                          [R3]       Table S7
+     G2 culture rates with all follow-up days as the denominator              [R3]       Table S12
 Every block runs inside its own try/except; a failing block prints its error and the rest continue.
 Counts below 10 are suppressed. Output: results/revision_summary.txt and results/revision_tables.xlsx
 """
@@ -1145,6 +1148,121 @@ def f_figure2(mp, odir):
     out(f"  Saved: {Path(odir) / 'Figure2_revised.png'} (and .tiff)")
 
 
+@block("G1. MOBILISATION WITHOUT COMMODE TRANSFERS (Table S7 addition)")
+def r_mob_no_commode(root, mp, base, sdum):
+    import re
+    import statsmodels.api as sm
+    from lifelines import CoxPHFitter
+    oob_all = re.compile(r"chair|ambul|walk|stand|commode|step|march|oob|out of bed", re.I)
+    oob_nc = re.compile(r"chair|ambul|walk|stand|step|march|oob|out of bed", re.I)
+    di = pd.read_csv(find(root, "d_items.csv.gz"))
+    lab = di.label.fillna("")
+    act = di[(di.linksto == "chartevents") & lab.str.contains(r"^activity$|activity / mobility \(jh-hlm\)", case=False, regex=True)]
+    ids, stays = set(act.itemid), set(mp.stay_id)
+    ce = scan(find(root, "chartevents.csv.gz"), ["stay_id", "charttime", "itemid", "value"],
+              lambda ch: ch[ch.itemid.isin(ids) & ch.stay_id.isin(stays)], label="chartevents (activity)")
+    ce["stay_id"] = ce.stay_id.astype("int64")
+    ce["charttime"] = pd.to_datetime(ce.charttime)
+    ce = ce.merge(mp[["stay_id", "intime"]], on="stay_id")
+    ce = ce[ce.charttime >= ce.intime].copy()
+    val = ce.value.astype("string").fillna("")
+    hlm = ce.itemid.map(dict(zip(act.itemid, act.label))).str.contains("JH-HLM", case=False).fillna(False)
+    num = pd.to_numeric(val.str.extract(r"^\s*(\d)")[0], errors="coerce")
+    has_commode = val.str.contains("commode", case=False).fillna(False)
+    commode = (hlm & (num == 4)) | ((~hlm) & has_commode)
+    ce["oob"] = np.where(hlm, num >= 4, val.str.contains(oob_all).fillna(False))
+    ce["oob_nc"] = np.where(hlm, num >= 5, val.str.contains(oob_nc).fillna(False) & ~has_commode)
+    ce["oob"] = ce.oob.astype(bool)
+    ce["oob_nc"] = ce.oob_nc.astype(bool)
+    out(f"  Out-of-bed entries: {sup(int(ce.oob.sum()))}; entries that include a commode transfer (text item or JH-HLM level 4): "
+        f"{npct(int((ce.oob & commode).sum()), int(ce.oob.sum()))}")
+    m = mp.copy()
+    m["oob_main"] = m.stay_id.map(ce[ce.oob].groupby("stay_id").charttime.min())
+    m["oob_nc"] = m.stay_id.map(ce[ce.oob_nc].groupby("stay_id").charttime.min())
+    if "oob_t" in m.columns:
+        agree = (m.oob_main.fillna(pd.Timestamp(0)) == m.oob_t.fillna(pd.Timestamp(0))).mean()
+        out(f"  Check: first out-of-bed time recomputed here agrees with the main analysis in {100 * agree:.1f}% of patients")
+    rows = []
+    for col, labl in [("oob_main", "Main definition (commode transfers included)"), ("oob_nc", "Commode transfers excluded")]:
+        rm_ = m[m.removed_icu]
+        before = int((rm_[col].notna() & (rm_[col] < rm_.cath_stop)).sum())
+        L = m[m.cath_stop > m.cath_start + pd.Timedelta("24h")].copy()
+        L["mob24"] = (L[col].notna() & (L[col] <= L.cath_start + pd.Timedelta("24h"))).astype(int)
+        t72 = L.cath_start + pd.Timedelta("72h")
+        end = pd.concat([L.cath_stop, t72], axis=1).min(axis=1)
+        L["t_h"] = (end - (L.cath_start + pd.Timedelta("24h"))).dt.total_seconds() / 3600
+        L["ev"] = np.select([L.removed_icu & (L.cath_stop <= t72), (~L.removed_icu) & (L.cath_stop <= t72)], [1, 2], 0)
+        L["rem72"] = (L.ev == 1).astype(int)
+        mob = L[L.mob24 == 1]
+        left = int((~mob.removed_icu.astype(bool)).sum())
+        cif = {}
+        for g in (1, 0):
+            s_ = L[L.mob24 == g]
+            cif[g] = (aj_at(s_.t_h.values, s_.ev.values, 1, days=(48,))[48],
+                      aj_at(s_.t_h.values, s_.ev.values, 2, days=(48,))[48])
+        cov = ["mob24"] + base + sdum
+        c = L[["t_h", "ev"] + cov].dropna()
+        c = c[c.t_h > 0].copy()
+        c["E"] = (c.ev == 1).astype(int)
+        cv = [x for x in cov if c[x].nunique() > 1]
+        f = CoxPHFitter().fit(c[["t_h", "E"] + cv], "t_h", "E").summary.loc["mob24"]
+        hr = f"{f['exp(coef)']:.2f} ({f['exp(coef) lower 95%']:.2f}–{f['exp(coef) upper 95%']:.2f}), p={fmt_p(f['p'])}"
+        lg_ = L[["rem72"] + cov].dropna()
+        cv2 = [x for x in cov if lg_[x].nunique() > 1]
+        lg = sm.Logit(lg_.rem72, sm.add_constant(lg_[cv2].astype(float))).fit(disp=0)
+        lo, hi = np.exp(lg.conf_int().loc["mob24"])
+        orr = f"{np.exp(lg.params['mob24']):.2f} ({lo:.2f}–{hi:.2f}), p={fmt_p(lg.pvalues['mob24'])}"
+        rows.append({"Definition": labl,
+                     "First out-of-bed before removal (removed in ICU), n (%)": npct(before, len(rm_)),
+                     "Mobilised by 24 h (landmark), n (%)": npct(len(mob), len(L)),
+                     "Mobilised by 24 h who left the ICU with the catheter in place, n (%)": npct(left, len(mob)),
+                     "CIF removal by 72 h, mobilised vs not, %": f"{cif[1][0]} vs {cif[0][0]}",
+                     "CIF discharge/death with catheter by 72 h, mobilised vs not, %": f"{cif[1][1]} vs {cif[0][1]}",
+                     "Adjusted OR, removal by 72 h": orr,
+                     "Cause-specific HR, removal 24-72 h": hr})
+    t = pd.DataFrame(rows)
+    out(t.set_index("Definition").T.to_string())
+    SHEETS["S7_no_commode"] = t
+
+
+@block("G2. URINE CULTURE RATES WITH ALL FOLLOW-UP DAYS AS THE DENOMINATOR (Table S12, harmonised with Table S20)")
+def r_culture_harmonised(mp, allspec, sdum):
+    import statsmodels.api as sm
+    x = mp[["stay_id", "subject_id", "cath_start", "fu_end"]].merge(allspec, on="subject_id")
+    x = x[(x.t >= x.cath_start) & (x.t <= x.fu_end)]
+    n = x.groupby("stay_id").micro_specimen_id.nunique()
+    m = mp.copy()
+    m["n_cult"] = m.stay_id.map(n).fillna(0)
+    m["days_fu"] = ((m.fu_end - m.cath_start).dt.total_seconds() / 86400).clip(lower=1 / 24)
+    m["days_cab"] = m.time_cab.clip(lower=1 / 24)
+    rows = []
+    groups = [("Total", m)] + [(f"Sex: {'female' if v else 'male'}", m[m.female == v]) for v in (1, 0)] + \
+             [(f"Service: {s}", m[m.svc == s]) for s in ["General surgery", "Cardiac surgery", "Neurosurgery", "Trauma surgery", "Other surgery"]] + \
+             [(f"Braden <=12: {v}", m[m.braden_high == v]) for v in (1, 0)] + \
+             [(f"Period: {v}", m[m.anchor_year_group == v]) for v in sorted(m.anchor_year_group.dropna().unique())]
+    for lab, g in groups:
+        k = int(g.n_cult.sum())
+        rows.append({"Group": lab, "Patients": sup(len(g)), "Cultures": sup(k),
+                     "Follow-up days": f"{g.days_fu.sum():.0f}",
+                     "Cultures per 1000 follow-up days (95% CI)": rate_str(k, g.days_fu.sum()),
+                     "Previous Table S12 (days at risk for CAB)": rate_str(k, g.days_cab.sum())})
+    t = pd.DataFrame(rows)
+    out(t.to_string(index=False))
+    out(f"  Follow-up days: total {m.days_fu.sum():.0f}; days at risk for CAB (follow-up stops at the first CAB): {m.days_cab.sum():.0f}")
+    cv = ["age10", "female", "emergency", "vent24", "braden_high", "periop", "sofa", "period_2014_2016", "period_2017_2022"] + sdum
+    mm = m[["n_cult", "days_fu"] + cv].dropna()
+    glm = sm.GLM(mm.n_cult, sm.add_constant(mm[cv].astype(float)), family=sm.families.Poisson(),
+                 offset=np.log(mm.days_fu)).fit(cov_type="HC0")
+    ci = np.exp(glm.conf_int())
+    t2 = pd.DataFrame({"Variable": cv, "IRR": np.exp(glm.params[cv]).round(2).values,
+                       "lo": ci.loc[cv, 0].round(2).values, "hi": ci.loc[cv, 1].round(2).values,
+                       "p": [fmt_p(v) for v in glm.pvalues[cv]]})
+    out("  Poisson regression of culture count (offset log follow-up days; robust SE):")
+    out(t2.to_string(index=False))
+    SHEETS["S12a_harmonised"] = t
+    SHEETS["S12b_harmonised"] = t2
+
+
 # ======================================================================
 def run_all(ctx, root):
     mp, full = ctx["mp"], ctx["d"]
@@ -1183,6 +1301,9 @@ def run_all(ctx, root):
     r_recath_selection(ctx["rm"], ctx["SDUM"])
     # F  revised figure
     f_figure2(mp, ctx.get("odir", Path(__file__).with_name("results")))
+    # G  second-round additions
+    r_mob_no_commode(root, mp, ctx["base"], ctx["SDUM"])
+    r_culture_harmonised(mp, ctx["allspec"], ctx["SDUM"])
     odir = Path(ctx.get("odir", Path(__file__).with_name("results")))
     odir.mkdir(exist_ok=True)
     (odir / "revision_summary.txt").write_text("\n".join(LOG), encoding="utf-8")
@@ -1209,6 +1330,10 @@ if __name__ == "__main__":
             r_recath_selection(ctx["rm"], ctx["SDUM"])
         if "F1" in sel:
             f_figure2(mp, ctx.get("odir", Path(__file__).with_name("results")))
+        if "G1" in sel:
+            r_mob_no_commode(a.root, mp, ctx["base"], ctx["SDUM"])
+        if "G2" in sel:
+            r_culture_harmonised(mp, ctx["allspec"], ctx["SDUM"])
         odir = Path(ctx.get("odir", Path(__file__).with_name("results")))
         odir.mkdir(exist_ok=True)
         (odir / "revision_new_blocks.txt").write_text("\n".join(LOG), encoding="utf-8")
